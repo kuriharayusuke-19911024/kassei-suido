@@ -706,6 +706,7 @@ footer .adm{color:#5C6E75;text-decoration:underline;background:none;border:none;
         <label style="align-self:center;font-size:13px;white-space:nowrap"><input type="checkbox" id="invInclBilled"> 請求済も含める</label>
         <button class="minibtn" id="invPrint">印刷</button>
         <button class="minibtn" id="invPdf">PDFでダウンロード</button>
+        <button class="minibtn" id="invLedger" title="請求書台帳に登録して請求書番号をもらう">台帳に登録</button>
       </div>
       <div id="invList"><div class="empty">締め月を選んで「請求書をつくる」を押してください。</div></div>
     </div>
@@ -1280,6 +1281,26 @@ function invRange(){
 const jm = v => { const [y,m] = v.split("-").map(Number); return `${y}年${m}月`; };
 
 let INV = {};   // { 顧客名: [注文...] }
+let CUR_INV = null; // いま表示している請求書 {cust, m0, m, total}
+
+/* ---------- 請求書台帳（丹匠グループ共通。Notionの請求書台帳に1行入り、番号がもらえる） ----------
+   台帳のURLと合言葉は、最初に「台帳に登録」を押したときに1回だけ聞いて、この端末に覚える（ページには書かない） */
+const LEDGER_SAVE = "ledgerInvoices";   // 登録した請求書の控え { "お客さん|最初の月|締め月": {number, issueDate, total} }
+function ledgerSaved(cust, m0, m, total){
+  const all = JSON.parse(localStorage.getItem(LEDGER_SAVE) || "{}");
+  const r = all[cust + "|" + m0 + "|" + m];
+  return r && r.total === total ? r : null;   // 金額が変わったら登録し直し
+}
+async function ledgerPost(body){
+  let url = localStorage.getItem("ledgerUrl") || "", key = localStorage.getItem("ledgerKey") || "";
+  if(!url){ url = (prompt("請求書台帳のURLを入れてください（最初の1回だけ）") || "").trim(); if(!url) return null; localStorage.setItem("ledgerUrl", url); }
+  if(!key){ key = (prompt("請求書台帳の合言葉を入れてください（最初の1回だけ）") || "").trim(); if(!key) return null; localStorage.setItem("ledgerKey", key); }
+  const r = await fetch(url, { method:"POST", headers:{ "Content-Type":"text/plain" }, body: JSON.stringify(Object.assign({ key }, body)) });
+  const j = await r.json();
+  if(j.error === "unauthorized"){ localStorage.removeItem("ledgerKey"); throw new Error("合言葉が違います。もう一度押してください"); }
+  if(j.error) throw new Error(j.error);
+  return j;
+}
 
 function fillCustomers(){
   const [m, mTo] = invRange();
@@ -1305,6 +1326,7 @@ function renderInvoice(){
   const [m0, m] = invRange();
   const cust = $("invCust").value;
   if(!m || !cust || !INV[cust]){
+    CUR_INV = null;
     $("invList").innerHTML = '<div class="empty">お客さんを選ぶと、その方の請求書だけが出ます。</div>';
     return;
   }
@@ -1319,10 +1341,14 @@ function renderInvoice(){
     date: fmtDate(o.receivedAt),
     name: l.name + "（" + l.spec + "）", qty: l.qty, price: l.price, amount: l.amount })));
   const sub = rows.reduce((s,r) => s + r.amount, 0), tax = Math.floor(sub * TAX);
+  const reg = ledgerSaved(cust, m0, m, sub+tax);
+  const invNo = reg ? reg.number : "", invNoDate = reg ? reg.issueDate : "";
+  CUR_INV = { cust, m0, m, total: sub+tax };
 
   $("invList").innerHTML = `
     <div class="inv">
       <h2>請求書</h2>
+      ${invNo ? `<div style="text-align:right;font-size:12.5px;color:var(--ink2)">請求書No. ${esc(invNo)}　発行日 ${esc(invNoDate)}</div>` : ""}
       <div class="ihd">
         <div><div class="to">${esc(cust)} 御中</div>
           <div style="font-size:12.5px;color:var(--ink2);margin-top:10px">${closing} 締め<br>お支払期限：${due}</div></div>
@@ -1350,12 +1376,42 @@ $("invInclBilled").addEventListener("change", fillCustomers);
 $("invCust").addEventListener("change", renderInvoice);
 $("invPrint").addEventListener("click", ()=>{
   if(!$("invList").querySelector(".inv")){ alert("先に月とお客さんを選んでください。"); return; }
+  if(!ledgerCheck()) return;
   window.print();
 });
+// 台帳に登録して番号をもらう（同じお客さん・同じ締め月は1枚。金額が変わったら差し替え）
+$("invLedger").addEventListener("click", async ()=>{
+  if(!CUR_INV || !$("invList").querySelector(".inv")){ alert("先に月とお客さんを選んでください。"); return; }
+  const { cust, m0, m, total } = CUR_INV;
+  const btn = $("invLedger"); btn.disabled = true; btn.textContent = "登録中…";
+  try{
+    const d0 = new Date(), today = d0.getFullYear() + "-" + String(d0.getMonth()+1).padStart(2,"0") + "-" + String(d0.getDate()).padStart(2,"0");
+    const body = { action:"register", business:"活性誘導水", company:"丹波土匠", to:cust, total, period:m, issueDate:today, source:"kassei-suido" };
+    let j = await ledgerPost(body);
+    if(!j) return;
+    if(j.needReplace){
+      if(!confirm(`${cust} の${jm(m)}締めの請求書は、台帳に No.${j.number}（${yen(j.total)}）があります。\n今の内容（${yen(total)}）で差し替えますか？`)) return;
+      j = await ledgerPost(Object.assign(body, { replace:true }));
+    }
+    const all = JSON.parse(localStorage.getItem(LEDGER_SAVE) || "{}");
+    all[cust + "|" + m0 + "|" + m] = { number:j.number, issueDate:today, total };
+    localStorage.setItem(LEDGER_SAVE, JSON.stringify(all));
+    renderInvoice();
+    alert(`台帳に登録しました。請求書No. ${j.number}` + (j.status === "要確認" ? "\n（同じ月の請求書があるため「要確認」になっています）" : ""));
+  }catch(e){ alert("台帳に登録できませんでした：" + e.message); }
+  finally{ btn.disabled = false; btn.textContent = "台帳に登録"; }
+});
+function ledgerCheck(){
+  if(CUR_INV && localStorage.getItem("ledgerUrl") && !ledgerSaved(CUR_INV.cust, CUR_INV.m0, CUR_INV.m, CUR_INV.total))
+    return confirm("まだ請求書台帳に登録していません（番号なし）。このまま進めますか？\n※先に「台帳に登録」を押すと番号が入ります");
+  return true;
+}
+
 // PDFをファイルでダウンロード（ファイル名：請求書_活性誘導水_お客さん_期間.pdf）
 $("invPdf").addEventListener("click", async ()=>{
   const el = $("invList").querySelector(".inv");
   if(!el){ alert("先に月とお客さんを選んでください。"); return; }
+  if(!ledgerCheck()) return;
   if(!SELLER.bank && !confirm("振込先が入っていません。このままPDFにしますか？")) return;
   if(!window.html2pdf){
     await new Promise((ok,ng)=>{ const sc=document.createElement("script");
